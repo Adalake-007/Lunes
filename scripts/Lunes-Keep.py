@@ -281,11 +281,125 @@ def wait_for_turnstile_success(sb, timeout: int = 30) -> bool:
     return False
 
 
+# Turnstile 复选框定位: 返回组件左缘 + 复选框中心处的视口坐标 (移植自 Auto-Renew-Bothosting)
+TS_COORDS_JS = """
+function findWidget(root) {
+    var els = root.querySelectorAll(
+        'iframe[src*="challenges.cloudflare.com"], .cf-turnstile, [id*="cf-chl"]');
+    for (var i = 0; i < els.length; i++) {
+        var r = els[i].getBoundingClientRect();
+        if (r.width > 50 && r.height > 20) return els[i];
+    }
+    var all = root.querySelectorAll('*');
+    for (var j = 0; j < all.length; j++) {
+        if (all[j].shadowRoot) {
+            var f = findWidget(all[j].shadowRoot);
+            if (f) return f;
+        }
+    }
+    return null;
+}
+function boxFromTokenInput() {
+    var el = document.querySelector('input[name="cf-turnstile-response"]');
+    var cur = el ? el.parentElement : null;
+    for (var k = 0; k < 6 && cur; k++) {
+        var r = cur.getBoundingClientRect();
+        if (r.width > 100 && r.width < 600 && r.height > 30 && r.height < 140) return cur;
+        cur = cur.parentElement;
+    }
+    return null;
+}
+var hit = findWidget(document) || boxFromTokenInput();
+if (!hit) return null;
+var hr = hit.getBoundingClientRect();
+if (hr.y < 0 || hr.y + hr.height > window.innerHeight) {
+    try { hit.scrollIntoView({block: "center"}); } catch (e) {}
+    hr = hit.getBoundingClientRect();
+}
+return {cx: Math.round(hr.x + %d), cy: Math.round(hr.y + hr.height / 2),
+        w: Math.round(hr.width), h: Math.round(hr.height),
+        win: [window.screenX, window.screenY, window.outerHeight, window.innerHeight,
+              window.devicePixelRatio]};
+"""
+
+TURNSTILE_STATE_JS = """
+var inp = document.querySelector('input[name="cf-turnstile-response"]');
+var ifr = document.querySelector('iframe[src*="challenges.cloudflare.com"]');
+var ir = ifr ? ifr.getBoundingClientRect() : null;
+var tok = '';
+try { if (window.turnstile && window.turnstile.getResponse) tok = window.turnstile.getResponse() || ''; } catch (e) {}
+if (!tok && inp) tok = inp.value || '';
+var wrap = inp && inp.parentElement ? inp.parentElement.getBoundingClientRect() : null;
+var gl = 'none';
+try {
+    var c = document.createElement('canvas');
+    var g = c.getContext('webgl') || c.getContext('experimental-webgl');
+    if (g) {
+        var d = g.getExtension('WEBGL_debug_renderer_info');
+        gl = d ? g.getParameter(d.UNMASKED_RENDERER_WEBGL) : 'webgl';
+    }
+} catch (e) {}
+return {present: !!inp, token: tok.length,
+        iframe: ir ? [Math.round(ir.x), Math.round(ir.y), Math.round(ir.width), Math.round(ir.height)] : null,
+        wrap: wrap ? [Math.round(wrap.x), Math.round(wrap.y), Math.round(wrap.width), Math.round(wrap.height)] : null,
+        focus: document.hasFocus(), vis: document.visibilityState, gl: gl,
+        win: [window.screenX, window.screenY, window.outerHeight, window.innerHeight, window.devicePixelRatio]};
+"""
+
+XPAD = 30
+
+
+def _windows_mouse_click(x: int, y: int) -> bool:
+    """OS 级真实鼠标点击 (Windows ctypes), 对 Turnstile 最可靠"""
+    try:
+        import ctypes
+        user32 = ctypes.windll.user32
+        user32.SetCursorPos(int(x), int(y))
+        time.sleep(0.08)
+        user32.mouse_event(0x0002, 0, 0, 0, 0)   # LEFTDOWN
+        time.sleep(0.03)
+        user32.mouse_event(0x0004, 0, 0, 0, 0)   # LEFTUP
+        return True
+    except Exception as e:
+        logger.warning(f"Windows 鼠标点击失败: {e}")
+        return False
+
+
+def _click_turnstile_coords(sb, locate_timeout: int = 10, xpad: int = XPAD) -> bool:
+    """JS 定位复选框后用 OS 级真实鼠标点击 (含窗口偏移校正)"""
+    coords = None
+    deadline = time.time() + locate_timeout
+    while time.time() < deadline:
+        try:
+            coords = sb.execute_script(TS_COORDS_JS % xpad)
+        except Exception:
+            coords = None
+        if coords:
+            break
+        time.sleep(1)
+    if not coords:
+        logger.warning("⚠️ 无法定位 Turnstile 坐标")
+        return False
+    try:
+        win = coords.get("win") or [0, 0, 0, 0]
+        sx, sy = int(win[0] or 0), int(win[1] or 0)
+        bar = int(win[2] or 0) - int(win[3] or 0)
+        ax = int(coords["cx"]) + sx
+        ay = int(coords["cy"]) + sy + bar
+        logger.info(f"🖱️ 坐标点击 Turnstile ({ax}, {ay}) box={coords.get('w')}x{coords.get('h')}")
+        if os.name == "nt":
+            return _windows_mouse_click(ax, ay)
+        return False
+    except Exception as e:
+        logger.warning(f"坐标点击失败: {e}")
+        return False
+
+
 def click_turnstile(sb, tier: int = 0) -> bool:
     """按轮换方式点击 Turnstile 复选框 (与 Auto-Renew-Bothosting 的 Windows 方案一致):
     0: driver.uc_gui_click_captcha() —— SeleniumBase 官方 UC 方案 (pyautogui 真实点击)
-    1: sb.cdp.solve_captcha()        —— CDP 可信点击
-    2: sb.cdp.click_captcha()        —— 兜底
+    1: OS 级坐标点击 (Windows ctypes) —— JS 定位复选框后真实鼠标点击
+    2: sb.cdp.solve_captcha() / click_captcha() (若当前版本提供) 兜底
     """
     drv = getattr(sb, "driver", None)
     cdp = getattr(sb, "cdp", None)
@@ -301,23 +415,17 @@ def click_turnstile(sb, tier: int = 0) -> bool:
         return False
 
     if tier == 1:
-        if cdp is not None and hasattr(cdp, "solve_captcha"):
+        return _click_turnstile_coords(sb)
+
+    for name in ("solve_captcha", "click_captcha"):
+        if cdp is not None and hasattr(cdp, name):
             try:
-                logger.info("🖱️ 调用 sb.cdp.solve_captcha() ...")
-                cdp.solve_captcha()
+                logger.info(f"🖱️ 调用 sb.cdp.{name}() ...")
+                getattr(cdp, name)()
                 return True
             except Exception as e:
-                logger.warning(f"solve_captcha 出错: {e}")
-        return False
-
-    if cdp is not None and hasattr(cdp, "click_captcha"):
-        try:
-            logger.info("🖱️ 调用 sb.cdp.click_captcha() ...")
-            cdp.click_captcha()
-            return True
-        except Exception as e:
-            logger.warning(f"click_captcha 出错: {e}")
-    return False
+                logger.warning(f"{name} 出错: {e}")
+    return _click_turnstile_coords(sb)
 
 
 def solve_turnstile(sb, timeout: int = 120, first_wait: float = 8.0, click_retry: float = 10.0) -> bool:
@@ -332,10 +440,21 @@ def solve_turnstile(sb, timeout: int = 120, first_wait: float = 8.0, click_retry
             logger.info("✅ Turnstile 验证成功")
             return True
         if time.time() >= next_click:
+            try:
+                st = sb.execute_script(TURNSTILE_STATE_JS) or {}
+                logger.info(f"🔎 状态: present={st.get('present')} token={st.get('token')} "
+                            f"iframe={st.get('iframe')} wrap={st.get('wrap')} focus={st.get('focus')} "
+                            f"vis={st.get('vis')} gl={str(st.get('gl'))[:40]} win={st.get('win')}")
+            except Exception as e:
+                logger.info(f"🔎 状态读取失败: {e}")
             tier = attempts % 3
             attempts += 1
             logger.info(f"🖱️ 第 {attempts} 次点击 Turnstile 验证框 (方式 {tier + 1}/3)...")
             click_turnstile(sb, tier=tier)
+            try:
+                sb.save_screenshot(str(OUTPUT_DIR / "turnstile_after.png"))
+            except Exception:
+                pass
             next_click = time.time() + click_retry
         time.sleep(1)
     if turnstile_token_present(sb):
