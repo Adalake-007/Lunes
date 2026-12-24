@@ -15,6 +15,13 @@ from typing import Optional
 from seleniumbase import SB
 from seleniumbase.common.exceptions import TimeoutException
 
+# Windows 控制台默认 cp1252/GBK, 输出中文/emoji 会 UnicodeEncodeError; 强制 UTF-8
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
 # ================== 配置 ==================
 BETADASH_LOGIN_URL = "https://betadash.lunes.host/login"
 OUTPUT_DIR = Path("output/screenshots")
@@ -217,7 +224,7 @@ def bypass_cloudflare_interstitial(sb, email: str, max_attempts: int = 3) -> boo
     for attempt in range(max_attempts):
         logger.info(f"CF 绕过尝试 {attempt + 1}/{max_attempts}")
         try:
-            sb.uc_gui_click_captcha()
+            click_turnstile(sb, tier=attempt % 3)
             time.sleep(6)
             check_and_exit_on_rate_limit(sb, email)
             if not is_cloudflare_interstitial(sb):
@@ -240,26 +247,100 @@ def bypass_cloudflare_interstitial(sb, email: str, max_attempts: int = 3) -> boo
     return False
 
 
+def turnstile_token_present(sb) -> bool:
+    """Turnstile token 是否已出现 (隐藏域 / g-recaptcha / 官方 JS 接口 / iframe state)。"""
+    try:
+        return bool(sb.execute_script('''
+            var resp = document.querySelector('input[name="cf-turnstile-response"]');
+            if (resp && resp.value && resp.value.length > 20) return true;
+            var grecap = document.querySelector('textarea[name="g-recaptcha-response"]');
+            if (grecap && grecap.value && grecap.value.length > 20) return true;
+            try {
+                if (window.turnstile && window.turnstile.getResponse) {
+                    var t = window.turnstile.getResponse();
+                    if (t && t.length > 20) return true;
+                }
+            } catch (e) {}
+            var iframe = document.querySelector('iframe[src*="challenges.cloudflare.com"]');
+            if (iframe && iframe.getAttribute("data-state") === "solved") return true;
+            return false;
+        '''))
+    except Exception:
+        return False
+
+
 def wait_for_turnstile_success(sb, timeout: int = 30) -> bool:
     logger.info("等待 Turnstile 验证...")
     start = time.time()
     while time.time() - start < timeout:
-        try:
-            success = sb.execute_script('''
-                var resp = document.querySelector('input[name="cf-turnstile-response"]');
-                if (resp && resp.value && resp.value.length > 20) return true;
-                var grecap = document.querySelector('textarea[name="g-recaptcha-response"]');
-                if (grecap && grecap.value && grecap.value.length > 20) return true;
-                var iframe = document.querySelector('iframe[src*="challenges.cloudflare.com"]');
-                if (iframe && iframe.getAttribute("data-state") === "solved") return true;
-                return false;
-            ''')
-            if success:
-                logger.info("✅ Turnstile 验证成功")
-                return True
-        except:
-            pass
+        if turnstile_token_present(sb):
+            logger.info("✅ Turnstile 验证成功")
+            return True
         time.sleep(1)
+    logger.warning("⏰ Turnstile 验证超时")
+    return False
+
+
+def click_turnstile(sb, tier: int = 0) -> bool:
+    """按轮换方式点击 Turnstile 复选框 (与 Auto-Renew-Bothosting 的 Windows 方案一致):
+    0: driver.uc_gui_click_captcha() —— SeleniumBase 官方 UC 方案 (pyautogui 真实点击)
+    1: sb.cdp.solve_captcha()        —— CDP 可信点击
+    2: sb.cdp.click_captcha()        —— 兜底
+    """
+    drv = getattr(sb, "driver", None)
+    cdp = getattr(sb, "cdp", None)
+
+    if tier == 0:
+        if drv is not None and hasattr(drv, "uc_gui_click_captcha"):
+            try:
+                logger.info("🖱️ 调用 driver.uc_gui_click_captcha() ...")
+                drv.uc_gui_click_captcha()
+                return True
+            except Exception as e:
+                logger.warning(f"uc_gui_click_captcha 出错: {e}")
+        return False
+
+    if tier == 1:
+        if cdp is not None and hasattr(cdp, "solve_captcha"):
+            try:
+                logger.info("🖱️ 调用 sb.cdp.solve_captcha() ...")
+                cdp.solve_captcha()
+                return True
+            except Exception as e:
+                logger.warning(f"solve_captcha 出错: {e}")
+        return False
+
+    if cdp is not None and hasattr(cdp, "click_captcha"):
+        try:
+            logger.info("🖱️ 调用 sb.cdp.click_captcha() ...")
+            cdp.click_captcha()
+            return True
+        except Exception as e:
+            logger.warning(f"click_captcha 出错: {e}")
+    return False
+
+
+def solve_turnstile(sb, timeout: int = 120, first_wait: float = 8.0, click_retry: float = 10.0) -> bool:
+    """轮询 token; 每轮最多点一次, 轮换 3 种点击方式, 避免连点打断验证。"""
+    if turnstile_token_present(sb):
+        return True
+    deadline = time.time() + timeout
+    next_click = time.time() + first_wait
+    attempts = 0
+    while time.time() < deadline:
+        if turnstile_token_present(sb):
+            logger.info("✅ Turnstile 验证成功")
+            return True
+        if time.time() >= next_click:
+            tier = attempts % 3
+            attempts += 1
+            logger.info(f"🖱️ 第 {attempts} 次点击 Turnstile 验证框 (方式 {tier + 1}/3)...")
+            click_turnstile(sb, tier=tier)
+            next_click = time.time() + click_retry
+        time.sleep(1)
+    if turnstile_token_present(sb):
+        logger.info("✅ Turnstile 验证成功")
+        return True
     logger.warning("⏰ Turnstile 验证超时")
     return False
 
@@ -361,20 +442,12 @@ def fill_and_submit(sb, email: str, password: str) -> bool:
     safe_screenshot(sb, sp)
 
     logger.info("处理 Turnstile 验证码...")
-    already_done = wait_for_turnstile_success(sb, timeout=5)
-    if already_done:
+    if turnstile_token_present(sb):
         logger.info("Turnstile 已自动完成，直接提交")
     else:
         logger.info("Turnstile 未自动完成，尝试点击...")
-        for click_attempt in range(3):
-            try:
-                sb.uc_gui_click_captcha()
-                logger.info(f"点击验证码第 {click_attempt + 1} 次")
-            except Exception as e:
-                logger.warning(f"点击验证码异常 (第 {click_attempt + 1} 次): {e}")
-            time.sleep(2)
-            if wait_for_turnstile_success(sb, timeout=10):
-                break
+        if solve_turnstile(sb, timeout=120):
+            logger.info("✅ Turnstile 验证成功")
         else:
             logger.warning("Turnstile 多次尝试后仍未通过，尝试强制提交...")
 
@@ -554,16 +627,23 @@ def betadash_login(
             break
 
         try:
+            chrome_args = ["--disable-blink-features=AutomationControlled"]
+            if proxy:
+                # 代理场景下禁止 WebRTC 走直连 UDP, 避免真实 IP 泄露与出口 IP 不一致
+                chrome_args.append("--force-webrtc-ip-handling-policy=disable_non_proxied_udp")
             sb_kwargs = dict(
                 uc=True,
                 test=True,
-                locale="en",
+                locale="en-US",
                 headed=not is_linux(),
                 user_data_dir=None,
-                chromium_arg="--disable-blink-features=AutomationControlled",
+                chromium_arg=chrome_args,
             )
             if proxy:
                 sb_kwargs["proxy"] = proxy
+                logger.info(f"🔗 挂载代理: {proxy}")
+            else:
+                logger.info("🍭 未使用代理，直连访问")
 
             with SB(**sb_kwargs) as sb:
                 init_status = handle_initial_page(sb, email)
