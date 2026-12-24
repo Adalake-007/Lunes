@@ -10,7 +10,7 @@ on:
 jobs:
   keepalive:
     name: 执行保活
-    runs-on: ubuntu-latest
+    runs-on: windows-latest
     permissions:
       contents: read
       actions: write
@@ -25,35 +25,41 @@ jobs:
       - name: 设置 Python
         uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: '3.12'
 
       - name: 安装依赖
+        shell: pwsh
         run: |
-          sudo apt-get update && sudo apt-get install -y xvfb
-          pip install seleniumbase>=4.25.0 pyvirtualdisplay>=3.0 requests>=2.31.0
+          pip install "seleniumbase>=4.25.0" "requests>=2.31.0" pyautogui
+          seleniumbase install chromedriver
 
       - name: 设置代理
+        shell: pwsh
         env:
           NODE_LINK: ${{ secrets.NODE_LINK }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
         run: |
-          chmod +x scripts/setup_proxy.sh
-          if ! bash scripts/setup_proxy.sh; then
-            echo "❌ 代理设置失败，发送通知..."
-            curl -s -X POST "https://api.telegram.org/bot${TG_BOT_TOKEN}/sendMessage" \
-              -d chat_id="${TG_CHAT_ID}" \
-              -d text="❌ Lunes Host 自动保活失败：代理不可用" \
-              --max-time 10 || true
+          $PSNativeCommandUseErrorActionPreference = $false
+          pwsh -NoProfile -ExecutionPolicy Bypass -File ./scripts/setup_proxy.ps1
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "❌ 代理设置失败，发送通知..."
+            try {
+              $body = @{ chat_id = $env:TG_CHAT_ID; text = "❌ Lunes Host 自动保活失败：代理不可用" }
+              Invoke-RestMethod -Uri "https://api.telegram.org/bot$($env:TG_BOT_TOKEN)/sendMessage" -Method Post -Body $body -TimeoutSec 15 | Out-Null
+            } catch {
+              Write-Host "TG 通知失败: $_"
+            }
             exit 1
-          fi
+          }
 
       - name: 执行保活
         env:
           LUNES: ${{ secrets.LUNES }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
-          PROXY_SERVER: ${{ env.PROXY_SERVER }}    # 由 setup_proxy.sh 写入格式:socks5://127.0.0.1:1080
+          PYTHONUTF8: "1"
+          PYTHONIOENCODING: "utf-8"
         run: python scripts/Lunes-Keep.py
 
 #      - name: 上传截图
@@ -63,6 +69,14 @@ jobs:
 #          name: screenshots-${{ github.run_number }}
 #          path: output/screenshots/
 #          retention-days: 3
+
+      - name: 清理进程和临时文件
+        if: always()
+        shell: pwsh
+        run: |
+          Get-Process sing-box,chromedriver,chrome -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          Remove-Item -Force -ErrorAction SilentlyContinue sing-box.exe, sing-box-config.json, sing-box.log, sing-box.err, *.zip
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue sing-box-*-windows-amd64
 
       - name: 清理旧运行
         uses: Mattraks/delete-workflow-runs@v2
