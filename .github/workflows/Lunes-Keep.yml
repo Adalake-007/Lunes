@@ -62,13 +62,15 @@ jobs:
           PYTHONIOENCODING: "utf-8"
         run: python scripts/Lunes-Keep.py
 
-#      - name: 上传截图
-#        uses: actions/upload-artifact@v4
-#        if: always()
-#        with:
-#          name: screenshots-${{ github.run_number }}
-#          path: output/screenshots/
-#          retention-days: 3
+      - name: 上传截图
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: screenshots-${{ github.run_number }}
+          path: |
+            output/screenshots/
+            turnstile_after.png
+          retention-days: 3
 
       - name: 清理进程和临时文件
         if: always()
