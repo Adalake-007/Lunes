@@ -312,14 +312,18 @@ function boxFromTokenInput() {
 var hit = findWidget(document) || boxFromTokenInput();
 if (!hit) return null;
 var hr = hit.getBoundingClientRect();
-if (hr.y < 0 || hr.y + hr.height > window.innerHeight) {
+// GitHub Runner 屏幕仅 1024x768, 靠底部的组件屏幕坐标会超出屏幕而点不到;
+// 一律先滚到视口中央再重新测量
+if (hr.y < 120 || hr.y + hr.height > window.innerHeight - 120) {
     try { hit.scrollIntoView({block: "center"}); } catch (e) {}
     hr = hit.getBoundingClientRect();
 }
 return {cx: Math.round(hr.x + %d), cy: Math.round(hr.y + hr.height / 2),
         w: Math.round(hr.width), h: Math.round(hr.height),
         win: [window.screenX, window.screenY, window.outerHeight, window.innerHeight,
-              window.devicePixelRatio]};
+              window.devicePixelRatio],
+        screen: [window.screen.width, window.screen.height,
+                 window.screen.availWidth, window.screen.availHeight]};
 """
 
 TURNSTILE_STATE_JS = """
@@ -346,7 +350,7 @@ return {present: !!inp, token: tok.length,
         win: [window.screenX, window.screenY, window.outerHeight, window.innerHeight, window.devicePixelRatio]};
 """
 
-XPAD = 30
+XPAD = 22
 
 
 def _windows_mouse_click(x: int, y: int) -> bool:
@@ -386,7 +390,8 @@ def _click_turnstile_coords(sb, locate_timeout: int = 10, xpad: int = XPAD) -> b
         bar = int(win[2] or 0) - int(win[3] or 0)
         ax = int(coords["cx"]) + sx
         ay = int(coords["cy"]) + sy + bar
-        logger.info(f"🖱️ 坐标点击 Turnstile ({ax}, {ay}) box={coords.get('w')}x{coords.get('h')}")
+        logger.info(f"🖱️ 坐标点击 Turnstile ({ax}, {ay}) box={coords.get('w')}x{coords.get('h')} "
+                    f"viewport_xy=({coords.get('cx')},{coords.get('cy')}) screen={coords.get('screen')}")
         if os.name == "nt":
             return _windows_mouse_click(ax, ay)
         return False
