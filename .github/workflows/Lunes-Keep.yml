@@ -53,6 +53,14 @@ jobs:
             exit 1
           }
 
+      - name: 🍪 恢复 Cookie 缓存
+        uses: actions/cache/restore@v4
+        with:
+          path: .cookie_cache
+          key: lunes-cookies-${{ github.run_id }}
+          restore-keys: |
+            lunes-cookies-
+
       - name: 执行保活
         env:
           LUNES: ${{ secrets.LUNES }}
@@ -61,6 +69,15 @@ jobs:
           PYTHONUTF8: "1"
           PYTHONIOENCODING: "utf-8"
         run: python scripts/Lunes-Keep.py
+
+      - name: 🍪 保存 Cookie 缓存
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: .cookie_cache
+          key: lunes-cookies-${{ github.run_id }}
+
 
       - name: 上传截图
         if: always()
