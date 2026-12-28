@@ -9,7 +9,7 @@ import json
 import platform
 import logging
 import requests
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
 
@@ -37,6 +37,13 @@ logging.basicConfig(
     datefmt="%Y-%m-%d %H:%M:%S"
 )
 logger = logging.getLogger("lunes-keep")
+
+# 北京时间 (Asia/Shanghai, UTC+8)。Windows runner 不带 IANA 时区库, 用固定偏移最稳
+BEIJING_TZ = timezone(timedelta(hours=8))
+
+
+def beijing_now_str() -> str:
+    return datetime.now(BEIJING_TZ).strftime("%Y-%m-%d %H:%M:%S")
 
 
 # ================== 辅助函数 ==================
@@ -357,7 +364,7 @@ def notify_telegram(email: str, ok: bool, msg: str = "", screenshot_file: str = 
             status,
             f"👤 登录账户: {mask_email(email)}",
             f"🔐 登录方式: {login_method or '—'}",
-            f"🕒 登录时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+            f"🕒 登录时间: {beijing_now_str()} (北京时间)",
         ]
         if msg:
             lines.append(f"信息: {msg}")
@@ -483,7 +490,7 @@ def bypass_cloudflare_interstitial(sb, email: str, max_attempts: int = 3) -> boo
     for attempt in range(max_attempts):
         logger.info(f"CF 绕过尝试 {attempt + 1}/{max_attempts}")
         try:
-            click_turnstile(sb, tier=attempt % 3)
+            click_turnstile(sb, tier=attempt % 4)
             time.sleep(6)
             check_and_exit_on_rate_limit(sb, email)
             if not is_cloudflare_interstitial(sb):
@@ -662,8 +669,10 @@ def _click_turnstile_coords(sb, locate_timeout: int = 10, xpad: int = XPAD) -> b
 def click_turnstile(sb, tier: int = 0) -> bool:
     """按轮换方式点击 Turnstile 复选框 (与 Auto-Renew-Bothosting 的 Windows 方案一致):
     0: driver.uc_gui_click_captcha() —— SeleniumBase 官方 UC 方案 (pyautogui 真实点击)
-    1: OS 级坐标点击 (Windows ctypes) —— JS 定位复选框后真实鼠标点击
-    2: sb.cdp.solve_captcha() / click_captcha() (若当前版本提供) 兜底
+    1: sb.cdp.solve_captcha()        —— CDP 可信点击 (若当前版本提供)
+    2: OS 级坐标点击 (Windows ctypes) —— JS 定位复选框后真实鼠标点击
+    3: sb.cdp.click_captcha()        —— CDP 兜底 (若当前版本提供)
+    返回是否真的发出了点击 (token 是否出现由外层轮询判断)。
     """
     drv = getattr(sb, "driver", None)
     cdp = getattr(sb, "cdp", None)
@@ -679,21 +688,33 @@ def click_turnstile(sb, tier: int = 0) -> bool:
         return False
 
     if tier == 1:
-        return _click_turnstile_coords(sb)
-
-    for name in ("solve_captcha", "click_captcha"):
-        if cdp is not None and hasattr(cdp, name):
+        if cdp is not None and hasattr(cdp, "solve_captcha"):
             try:
-                logger.info(f"🖱️ 调用 sb.cdp.{name}() ...")
-                getattr(cdp, name)()
+                logger.info("🖱️ 调用 sb.cdp.solve_captcha() ...")
+                cdp.solve_captcha()
                 return True
             except Exception as e:
-                logger.warning(f"{name} 出错: {e}")
-    return _click_turnstile_coords(sb)
+                logger.warning(f"solve_captcha 出错: {e}")
+        return False
+
+    if tier == 2:
+        return _click_turnstile_coords(sb)
+
+    if tier == 3:
+        if cdp is not None and hasattr(cdp, "click_captcha"):
+            try:
+                logger.info("🖱️ 调用 sb.cdp.click_captcha() ...")
+                cdp.click_captcha()
+                return True
+            except Exception as e:
+                logger.warning(f"click_captcha 出错: {e}")
+        return False
+    return False
 
 
-def solve_turnstile(sb, timeout: int = 120, first_wait: float = 8.0, click_retry: float = 10.0) -> bool:
-    """轮询 token; 每轮最多点一次, 轮换 3 种点击方式, 避免连点打断验证。"""
+def solve_turnstile(sb, timeout: int = 150, first_wait: float = 8.0, click_retry: float = 20.0) -> bool:
+    """轮询 token; 每轮最多点一次, 轮换 4 种点击方式, 避免连点打断验证。
+    每次点击后最多等 click_retry 秒 (默认 20s), 每秒查一次 token, 给 "Verifying..." 转圈留足时间。"""
     if turnstile_token_present(sb):
         return True
     deadline = time.time() + timeout
@@ -711,15 +732,18 @@ def solve_turnstile(sb, timeout: int = 120, first_wait: float = 8.0, click_retry
                             f"vis={st.get('vis')} gl={str(st.get('gl'))[:40]} win={st.get('win')}")
             except Exception as e:
                 logger.info(f"🔎 状态读取失败: {e}")
-            tier = attempts % 3
+            tier = attempts % 4
             attempts += 1
-            logger.info(f"🖱️ 第 {attempts} 次点击 Turnstile 验证框 (方式 {tier + 1}/3)...")
+            logger.info(f"🖱️ 第 {attempts} 次点击 Turnstile 验证框 (方式 {tier + 1}/4)...")
             click_turnstile(sb, tier=tier)
+            # 稍等 1.5s 让 "Verifying..." 转圈画出来再截图, 便于诊断
+            time.sleep(1.5)
             try:
                 sb.save_screenshot(str(OUTPUT_DIR / "turnstile_after.png"))
             except Exception:
                 pass
             next_click = time.time() + click_retry
+            logger.info(f"⏳ 等待 Turnstile 结果 (最多 {int(click_retry)}s, 每秒检查 token)...")
         time.sleep(1)
     if turnstile_token_present(sb):
         logger.info("✅ Turnstile 验证成功")
@@ -803,8 +827,11 @@ def handle_initial_page(sb, email: str) -> Optional[str]:
     return None
 
 
-def fill_and_submit(sb, email: str, password: str) -> bool:
-    """填写登录表单并提交"""
+def fill_and_submit(sb, email: str, password: str) -> tuple[bool, str, str]:
+    """填写登录表单并提交。
+    返回 (是否成功, 失败信息, 失败时该发给 TG 的截图路径)。
+    Turnstile 没拿到 token 时不提交 (避免被 Cloudflare 甩到空白报错页)。
+    """
     logger.info("填写登录信息...")
 
     try:
@@ -825,17 +852,22 @@ def fill_and_submit(sb, email: str, password: str) -> bool:
     safe_screenshot(sb, sp)
 
     logger.info("处理 Turnstile 验证码...")
+    ts_ok = True
     if turnstile_token_present(sb):
         logger.info("Turnstile 已自动完成，直接提交")
     else:
         logger.info("Turnstile 未自动完成，尝试点击...")
-        if solve_turnstile(sb, timeout=120):
+        if solve_turnstile(sb, timeout=150):
             logger.info("✅ Turnstile 验证成功")
         else:
-            logger.warning("Turnstile 多次尝试后仍未通过，尝试强制提交...")
+            ts_ok = False
 
     sp = screenshot_path("04-before-submit")
     safe_screenshot(sb, sp)
+
+    if not ts_ok:
+        logger.error("❌ Turnstile 验证未通过 (token=0)，不提交登录表单，避免跳到空白报错页")
+        return False, "Turnstile 验证未通过", sp
 
     logger.info("提交登录...")
     submitted = False
@@ -855,7 +887,7 @@ def fill_and_submit(sb, email: str, password: str) -> bool:
             logger.info("通过 JS 提交")
         except:
             logger.error("所有提交方式都失败")
-            return False
+            return False, "所有提交方式都失败", sp
 
     logger.info("等待登录结果...")
     time.sleep(6)
@@ -867,6 +899,16 @@ def fill_and_submit(sb, email: str, password: str) -> bool:
 
     if "/login" in current_url:
         try:
+            body_text = sb.execute_script(
+                "return document.body ? (document.body.innerText || '').trim() : '';"
+            ) or ""
+        except Exception:
+            body_text = ""
+        if "Complete the login verification" in body_text:
+            # Cloudflare 拒绝了提交, 此时页面是纯白报错页, 不能把这张发给 TG
+            logger.error("登录被 Cloudflare 拦截 (Complete the login verification and try again)")
+            return False, "Turnstile 验证未通过", sp
+        try:
             error_msg = sb.execute_script('''
                 var flash = document.querySelector('.flash-message, .error-message, .alert');
                 return flash ? flash.innerText.trim() : '';
@@ -875,13 +917,13 @@ def fill_and_submit(sb, email: str, password: str) -> bool:
                 logger.error(f"登录错误提示: {error_msg}")
         except:
             pass
-        sp = screenshot_path("05-login-failed")
-        safe_screenshot(sb, sp)
+        sp_fail = screenshot_path("05-login-failed")
+        safe_screenshot(sb, sp_fail)
         logger.error("登录失败 - 仍在登录页")
-        return False
+        return False, "登录失败（凭据错误或提交异常）", sp_fail
 
     logger.info("✅ 登录成功！")
-    return True
+    return True, "", ""
 
 
 def _extract_server_id(url: str) -> str:
@@ -1072,16 +1114,18 @@ def betadash_login(
                     init_status = handle_initial_page(sb, email)
                     if init_status is None:
                         result["message"] = "Cloudflare 绕过失败或登录表单未找到"
-                        result["screenshot"] = screenshot_path("02-cf-failed")
+                        sp_fail = screenshot_path("02-cf-failed")
+                        safe_screenshot(sb, sp_fail)
+                        result["screenshot"] = sp_fail
                         result["login_method"] = login_method
                         logger.warning(result["message"])
                         break
 
                     if init_status == "need_login":
-                        login_ok = fill_and_submit(sb, email, password)
+                        login_ok, fail_msg, fail_shot = fill_and_submit(sb, email, password)
                         if not login_ok:
-                            result["message"] = "登录失败（凭据错误或提交异常）"
-                            result["screenshot"] = screenshot_path("05-login-failed")
+                            result["message"] = fail_msg or "登录失败（凭据错误或提交异常）"
+                            result["screenshot"] = fail_shot
                             result["login_method"] = login_method
                             logger.warning(result["message"])
                             break
