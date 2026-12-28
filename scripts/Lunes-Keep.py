@@ -5,6 +5,7 @@ import os
 import sys
 import time
 import re
+import json
 import platform
 import logging
 import requests
@@ -24,6 +25,9 @@ for _stream in (sys.stdout, sys.stderr):
 
 # ================== 配置 ==================
 BETADASH_LOGIN_URL = "https://betadash.lunes.host/login"
+BETADASH_HOME_URL = "https://betadash.lunes.host/"
+COOKIE_HOST = "betadash.lunes.host"
+COOKIE_FILE = os.environ.get("COOKIE_FILE", ".cookie_cache/cookies.json").strip() or ".cookie_cache/cookies.json"
 OUTPUT_DIR = Path("output/screenshots")
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -45,18 +49,22 @@ def mask_url(url: str) -> str:
 
 
 def mask_email(email: str) -> str:
+    """邮箱脱敏: 前 2 位 + **** + 最后 1 位 @ 域名, 例如 98****t@gmail.com"""
+    email = (email or "").strip()
+    if not email:
+        return "（未知账户）"
     if '@' not in email:
-        return email[:1] + "***"
+        return email[:2] + "****"
     local, domain = email.split('@', 1)
-    masked_local = local[:1] + "***" if local else "***"
-    if '.' in domain:
-        parts = domain.split('.')
-        tld = parts[-1]
-        first_char = domain[0]
-        masked_domain = f"{first_char}***.{tld}" if len(parts) > 1 else f"{first_char}***"
+    if len(local) > 2:
+        masked_local = f"{local[:2]}****{local[-1]}"
+    elif len(local) == 2:
+        masked_local = f"{local[0]}****{local[-1]}"
+    elif local:
+        masked_local = f"{local}****"
     else:
-        masked_domain = domain[:1] + "***"
-    return f"{masked_local}@{masked_domain}"
+        masked_local = "****"
+    return f"{masked_local}@{domain}"
 
 
 def mask_server_id(server_id: str) -> str:
@@ -65,6 +73,246 @@ def mask_server_id(server_id: str) -> str:
     if len(server_id) <= 2:
         return server_id + "***"
     return server_id[:2] + "***"
+
+
+# ================== Cookie 缓存登录 ==================
+# 登录成功后把 betadash.lunes.host 的 Cookie 存到 COOKIE_FILE (默认 .cookie_cache/cookies.json),
+# 下次运行先带着缓存 Cookie 直接打开控制台, 有效就跳过登录页和 Turnstile;
+# 文件缺失/失效/过期时回退 LUNES 账号密码登录。任何日志都不打印 Cookie 值。
+COOKIE_ALLOWED_KEYS = ("name", "value", "path", "domain", "secure", "httpOnly", "expiry", "sameSite")
+
+
+def _uc_connected(sb) -> bool:
+    d = getattr(sb, "driver", None)
+    if d is None:
+        return False
+    try:
+        fn = getattr(d, "is_connected", None)
+        if callable(fn):
+            return bool(fn())
+    except Exception:
+        pass
+    if hasattr(d, "_is_connected"):
+        return bool(getattr(d, "_is_connected"))
+    try:
+        _ = d.window_handles
+        return True
+    except Exception:
+        return False
+
+
+def _uc_connect(sb) -> bool:
+    """UC 模式下 chromedriver 可能断开 (SeleniumBase 改走 CDP), 读写 Cookie 前先连上。
+    返回值: 调用前是否已连接 (True 表示本来就是连着的)。"""
+    try:
+        d = sb.driver
+        if getattr(d, "_is_using_uc", None) and not _uc_connected(sb):
+            d.connect()
+            return False
+    except Exception:
+        pass
+    return True
+
+
+def _uc_disconnect(sb) -> None:
+    try:
+        sb.disconnect()
+        return
+    except Exception:
+        pass
+    try:
+        sb.driver.disconnect()
+    except Exception:
+        pass
+
+
+def _sanitize_cookie(c) -> dict:
+    """只保留 WebDriver add_cookie 接受的字段。"""
+    if not isinstance(c, dict):
+        return {}
+    out = {}
+    for k in COOKIE_ALLOWED_KEYS:
+        if k in c and c[k] is not None:
+            out[k] = c[k]
+    if not out.get("name") or out.get("value") is None:
+        return {}
+    if "expiry" in out:
+        try:
+            out["expiry"] = int(float(out["expiry"]))
+        except Exception:
+            out.pop("expiry", None)
+    if out.get("sameSite") not in ("Strict", "Lax", "None"):
+        out.pop("sameSite", None)
+    out["domain"] = str(out.get("domain") or "")
+    if not out.get("path"):
+        out["path"] = "/"
+    return out
+
+
+def _cookie_domain_matches(cookie: dict, host: str) -> bool:
+    d = str(cookie.get("domain") or "").lstrip(".").lower()
+    host = (host or "").lower()
+    return bool(d) and (host == d or host.endswith("." + d))
+
+
+def _cookie_expired(cookie: dict, now: float = None) -> bool:
+    exp = cookie.get("expiry")
+    if exp is None:
+        return False
+    try:
+        return float(exp) <= (now if now is not None else time.time())
+    except Exception:
+        return False
+
+
+def load_cookie_cache(cookie_file: str = None) -> list:
+    """读取 Cookie 缓存, 只返回属于 COOKIE_HOST 且未过期的条目。不打印 Cookie 值。"""
+    cookie_file = cookie_file or COOKIE_FILE
+    try:
+        if not cookie_file or not os.path.exists(cookie_file):
+            return []
+        with open(cookie_file, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            raw = data.get("cookies") or []
+        elif isinstance(data, list):
+            raw = data
+        else:
+            return []
+        out, now = [], time.time()
+        for c in raw:
+            cc = _sanitize_cookie(c)
+            if not cc or not _cookie_domain_matches(cc, COOKIE_HOST):
+                continue
+            if _cookie_expired(cc, now):
+                continue
+            out.append(cc)
+        return out
+    except Exception as e:
+        logger.warning(f"⚠️ 读取 Cookie 缓存失败: {type(e).__name__}")
+        return []
+
+
+def save_cookie_cache(sb, cookie_file: str = None) -> bool:
+    """把浏览器里属于 COOKIE_HOST 的 Cookie 原子写回缓存文件 (临时文件 + os.replace)。不打印 Cookie 值。"""
+    cookie_file = cookie_file or COOKIE_FILE
+    if not cookie_file:
+        return False
+    was_connected = _uc_connect(sb)
+    try:
+        raw = sb.driver.get_cookies() or []
+    except Exception as e:
+        logger.warning(f"⚠️ 读取浏览器 Cookie 失败: {type(e).__name__}")
+        return False
+    finally:
+        if not was_connected:
+            _uc_disconnect(sb)
+    now = time.time()
+    cookies = []
+    for c in raw:
+        cc = _sanitize_cookie(c)
+        if not cc or not _cookie_domain_matches(cc, COOKIE_HOST):
+            continue
+        if _cookie_expired(cc, now):
+            continue
+        cookies.append(cc)
+    if not cookies:
+        logger.warning("⚠️ 当前没有可保存的 Cookie")
+        return False
+    tmp = ""
+    try:
+        parent = os.path.dirname(os.path.abspath(cookie_file))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        payload = {
+            "version": 1,
+            "host": COOKIE_HOST,
+            "saved_at": time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(now + 8 * 3600)),
+            "cookies": cookies,
+        }
+        tmp = f"{cookie_file}.tmp.{os.getpid()}"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False)
+        try:
+            os.chmod(tmp, 0o600)
+        except Exception:
+            pass
+        os.replace(tmp, cookie_file)
+        logger.info(f"🍪 已保存 Cookie 缓存 ({len(cookies)} 条 → {cookie_file})")
+        return True
+    except Exception as e:
+        logger.warning(f"⚠️ 写入 Cookie 缓存失败: {type(e).__name__}")
+        try:
+            if tmp and os.path.exists(tmp):
+                os.remove(tmp)
+        except Exception:
+            pass
+        return False
+
+
+def apply_cookies_to_browser(sb, cookies) -> int:
+    """把缓存 Cookie 写进浏览器 (需先打开目标域名的页面); 返回成功写入条数。"""
+    if not cookies:
+        return 0
+    was_connected = _uc_connect(sb)
+    added = 0
+    try:
+        for c in cookies:
+            try:
+                sb.driver.add_cookie(c)
+                added += 1
+            except Exception as e:
+                logger.warning(f"⚠️ 写入 Cookie 失败: {c.get('name')} ({type(e).__name__})")
+    except Exception as e:
+        logger.warning(f"⚠️ 写入 Cookie 异常: {type(e).__name__}")
+    finally:
+        if not was_connected:
+            _uc_disconnect(sb)
+    return added
+
+
+def is_dashboard_authenticated(sb) -> bool:
+    """当前页面是否已登录并进入 Lunes 控制台: 未跳 /login 且没有登录表单。"""
+    try:
+        url = (sb.get_current_url() or "").lower()
+    except Exception:
+        url = ""
+    if "/login" in url:
+        return False
+    try:
+        res = sb.execute_script('''
+            var loginForm = document.querySelector('input#email, input[name="email"], input[type="password"], form[action*="login"]');
+            if (loginForm) return false;
+            var body = document.body;
+            var dashMarker = (body && body.hasAttribute('data-dashboard-account'))
+                || document.querySelector('a.server-card, a[href*="/servers/"], .hero-panel, .dashboard, .sidebar');
+            return !!dashMarker;
+        ''')
+        return bool(res)
+    except Exception:
+        return False
+
+
+def get_server_name(sb, selector: str = "") -> str:
+    """从服务器卡片或详情页取服务器名称 (例如 adawong-server)。"""
+    try:
+        raw = sb.execute_script(r'''
+            var sel = arguments[0] || '';
+            if (sel) {
+                var el = document.querySelector(sel + ' .server-title');
+                if (el && el.innerText) return el.innerText.trim();
+            }
+            var t = (document.title || '').trim();
+            var m = t.match(/^Lunes Host\s*\|\s*Server\s+(.+)$/i);
+            if (m && m[1]) return m[1].trim();
+            var h = document.querySelector('.hero-card h1.text-3xl, .hero-card h1');
+            if (h && h.innerText) return h.innerText.trim();
+            var c = document.querySelector('.server-title');
+            return c && c.innerText ? c.innerText.trim() : '';
+        ''', selector)
+        return str(raw or "").strip()
+    except Exception:
+        return ""
 
 
 def setup_display():
@@ -94,18 +342,29 @@ def safe_screenshot(sb, path: str):
         logger.warning(f"截图失败: {e}")
 
 
-def notify_telegram(email: str, ok: bool, msg: str = "", screenshot_file: str = None):
+def notify_telegram(email: str, ok: bool, msg: str = "", screenshot_file: str = None,
+                    login_method: str = "", server_name: str = "", server_id: str = ""):
     try:
         token = os.environ.get("TELEGRAM_BOT_TOKEN")
         chat_id = os.environ.get("TELEGRAM_CHAT_ID")
         if not token or not chat_id:
             return
 
-        status = "✅ 保活成功" if ok else "❌ 保活失败"
-        lines = [status, "", f"账号：{email}"]
+        status = "✅ 续期成功" if ok else "❌ 保活失败"
+        lines = [
+            "🇺🇸 Lunes 保活通知",
+            "",
+            status,
+            f"👤 登录账户: {mask_email(email)}",
+            f"🔐 登录方式: {login_method or '—'}",
+            f"🕒 登录时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+        ]
         if msg:
-            lines.append(f"信息：{msg}")
-        lines.append(f"时间：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+            lines.append(f"信息: {msg}")
+        if server_name or server_id:
+            lines.append("")
+            lines.append(f"服务器: {server_name or '（未获取到）'}")
+            lines.append(f"ID: {server_id or '（未获取到）'}")
         lines.append("")
         lines.append("Lunes Host Auto Keep Alive")
         text = "\n".join(lines)
@@ -630,7 +889,7 @@ def _extract_server_id(url: str) -> str:
     return match.group(1) if match else "Unknown"
 
 
-def navigate_to_server(sb, email: str) -> tuple[bool, str, Optional[str]]:
+def navigate_to_server(sb, email: str) -> tuple[bool, str, Optional[str], str]:
     time.sleep(3)
 
     sp_dash = screenshot_path("06-dashboard")
@@ -644,8 +903,9 @@ def navigate_to_server(sb, email: str) -> tuple[bool, str, Optional[str]]:
     if "/servers/" in current_url:
         logger.info("✅ 已在服务器详情页")
         server_id = _extract_server_id(current_url)
+        server_name = get_server_name(sb)
         logger.info(f"服务器卡片 ID: {mask_server_id(server_id)}")
-        return True, server_id, sp_dash
+        return True, server_id, sp_dash, server_name
 
     found_selector = None
     primary_selector = 'a.server-card'
@@ -687,13 +947,13 @@ def navigate_to_server(sb, email: str) -> tuple[bool, str, Optional[str]]:
 
             if is_no_server:
                 logger.warning("⚠️  该账号下没有服务器（可能已被删除或未创建）")
-                return False, "NO_SERVER", sp
+                return False, "NO_SERVER", sp, ""
             else:
                 logger.error(f"未找到服务器卡片，页面内容片段: {body_text[:200]}")
-                return False, "PAGE_ERROR", sp
+                return False, "PAGE_ERROR", sp, ""
         except Exception as e:
             logger.error(f"读取页面内容失败: {e}")
-            return False, "PAGE_ERROR", sp
+            return False, "PAGE_ERROR", sp, ""
 
     try:
         href = sb.execute_script(f"return document.querySelector('{found_selector}').getAttribute('href') || '';")
@@ -701,6 +961,9 @@ def navigate_to_server(sb, email: str) -> tuple[bool, str, Optional[str]]:
     except:
         card_id = "Unknown"
     logger.info(f"服务器卡片 ID: {mask_server_id(card_id)}")
+
+    # 点击卡片前先从卡片上取服务器名称
+    card_server_name = get_server_name(sb, found_selector)
 
     logger.info("进入服务器详情页...")
     try:
@@ -713,7 +976,7 @@ def navigate_to_server(sb, email: str) -> tuple[bool, str, Optional[str]]:
             ''')
         except:
             logger.error("无法点击服务器卡片")
-            return False, "CLICK_ERROR", sp_dash
+            return False, "CLICK_ERROR", sp_dash, ""
 
     time.sleep(5)
     current_url = sb.get_current_url()
@@ -724,11 +987,12 @@ def navigate_to_server(sb, email: str) -> tuple[bool, str, Optional[str]]:
 
     if "/servers/" in current_url:
         server_id = _extract_server_id(current_url)
+        server_name = get_server_name(sb) or card_server_name
         logger.info("✅ 成功进入服务器详情页")
-        return True, server_id, sp_detail
+        return True, server_id, sp_detail, server_name
     else:
         logger.error("未能进入服务器详情页")
-        return False, "NAV_ERROR", sp_detail
+        return False, "NAV_ERROR", sp_detail, ""
 
 
 # ================== 主登录函数 ==================
@@ -739,7 +1003,8 @@ def betadash_login(
     max_retries: int = 1,
 ) -> dict:
     """执行登录并保活，仅在未触发速率限制时运行一次"""
-    result = {"success": False, "message": "", "screenshot": None}
+    result = {"success": False, "message": "", "screenshot": None,
+              "server_id": "", "server_name": "", "login_method": ""}
 
     logger.info("=" * 50)
     logger.info(f"Betadash 保活 | 邮箱: {mask_email(email)}")
@@ -770,30 +1035,73 @@ def betadash_login(
                 logger.info("🍭 未使用代理，直连访问")
 
             with SB(**sb_kwargs) as sb:
-                init_status = handle_initial_page(sb, email)
-                if init_status is None:
-                    result["message"] = "Cloudflare 绕过失败或登录表单未找到"
-                    result["screenshot"] = screenshot_path("02-cf-failed")
-                    logger.warning(result["message"])
-                    break
+                login_method = ""
+                logged_in = False
 
-                if init_status == "need_login":
-                    login_ok = fill_and_submit(sb, email, password)
-                    if not login_ok:
-                        result["message"] = "登录失败（凭据错误或提交异常）"
-                        result["screenshot"] = screenshot_path("05-login-failed")
+                # 1) 优先缓存 Cookie 登录 (跳过登录页与 Turnstile)
+                cached = load_cookie_cache()
+                if cached:
+                    logger.info(f"🍪 发现 Cookie 缓存 ({len(cached)} 条), 尝试免登录...")
+                    try:
+                        sb.uc_open_with_reconnect(f"https://{COOKIE_HOST}/robots.txt", reconnect_time=8)
+                        time.sleep(3)
+                        check_and_exit_on_rate_limit(sb, email)
+                        added = apply_cookies_to_browser(sb, cached)
+                        logger.info(f"🍪 已写入 {added} 条 Cookie, 打开控制台...")
+                        if added > 0:
+                            sb.uc_open_with_reconnect(BETADASH_HOME_URL, reconnect_time=8)
+                            time.sleep(4)
+                            check_and_exit_on_rate_limit(sb, email)
+                            if is_cloudflare_interstitial(sb):
+                                logger.info("检测到 Cloudflare 整页挑战 (Cookie 登录)")
+                                bypass_cloudflare_interstitial(sb, email)
+                            if is_dashboard_authenticated(sb):
+                                logged_in = True
+                                login_method = "缓存 Cookie 登录"
+                                logger.info("✅ 缓存 Cookie 登录成功, 已跳过登录页和 Turnstile")
+                            else:
+                                logger.info("ℹ️ Cookie 缓存已失效 (未进入控制台), 回退账号密码登录")
+                    except Exception as e:
+                        logger.warning(f"⚠️ Cookie 缓存登录异常: {type(e).__name__}")
+                else:
+                    logger.info("ℹ️ 未发现可用的 Cookie 缓存, 使用账号密码登录")
+
+                # 2) 回退: 账号密码登录
+                if not logged_in:
+                    login_method = "账号密码登录"
+                    init_status = handle_initial_page(sb, email)
+                    if init_status is None:
+                        result["message"] = "Cloudflare 绕过失败或登录表单未找到"
+                        result["screenshot"] = screenshot_path("02-cf-failed")
+                        result["login_method"] = login_method
                         logger.warning(result["message"])
                         break
 
-                nav_ok, server_id, screenshot = navigate_to_server(sb, email)
+                    if init_status == "need_login":
+                        login_ok = fill_and_submit(sb, email, password)
+                        if not login_ok:
+                            result["message"] = "登录失败（凭据错误或提交异常）"
+                            result["screenshot"] = screenshot_path("05-login-failed")
+                            result["login_method"] = login_method
+                            logger.warning(result["message"])
+                            break
+
+                # 登录成功立即保存最新 Cookie (后面就算导航失败, 下次也能直接复用)
+                save_cookie_cache(sb)
+
+                nav_ok, server_id, screenshot, server_name = navigate_to_server(sb, email)
 
                 if nav_ok:
+                    save_cookie_cache(sb)
                     result.update(
                         success=True,
-                        message=f"服务器: {server_id}",
+                        message="",
                         screenshot=screenshot,
+                        server_id=server_id,
+                        server_name=server_name,
+                        login_method=login_method,
                     )
-                    logger.info("✅ 保活成功！")
+                    logger.info(f"✅ 保活成功！服务器: {server_name or '（未获取到名称）'} (ID {server_id})")
                     return result
 
                 if server_id == "NO_SERVER":
@@ -801,6 +1109,9 @@ def betadash_login(
                         success=True,
                         message="登录成功，但该账号下没有服务器（可能已被删除）",
                         screenshot=screenshot,
+                        server_id="",
+                        server_name="",
+                        login_method=login_method,
                     )
                     logger.warning("⚠️  账号保活成功（无服务器），请确认服务器状态")
                     return result
@@ -808,6 +1119,9 @@ def betadash_login(
                     result.update(
                         message=f"导航失败: {server_id}",
                         screenshot=screenshot,
+                        server_id="",
+                        server_name="",
+                        login_method=login_method,
                     )
                     logger.error(f"导航失败 (code={server_id})，不再重试")
                     return result
@@ -833,6 +1147,9 @@ def main():
             ok=result["success"],
             msg=result["message"],
             screenshot_file=result["screenshot"],
+            login_method=result.get("login_method", ""),
+            server_name=result.get("server_name", ""),
+            server_id=result.get("server_id", ""),
         )
 
         if result["success"]:

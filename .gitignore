@@ -1,0 +1,6 @@
+# Cookie 缓存 (含登录会话, 绝不提交)
+.cookie_cache/
+# 运行产物与 Python 缓存
+output/
+__pycache__/
+*.pyc
